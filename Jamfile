@@ -319,7 +319,6 @@ rule warnings ( properties * )
 		result += <cxxflags>-Wno-switch-default ;
 
 		result += <cxxflags>-Wno-thread-safety-negative ;
-		result += <cxxflags>-Wno-nrvo ;
 	}
 
 	if <toolset>gcc in $(properties)
