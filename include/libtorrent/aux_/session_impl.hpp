@@ -417,8 +417,10 @@ namespace aux {
 			void on_ip_change(error_code const& ec);
 #if TORRENT_USE_ROUTE_SOCKET_NOTIFIER
 			void on_route_change(error_code const& ec);
+			void check_route_changes();
 #endif
-			void reopen_listen_sockets(bool map_ports = true);
+			void reopen_listen_sockets(bool map_ports = true
+				, std::optional<std::vector<ip_route>> routes = {});
 			void reopen_network_sockets(reopen_network_flags_t options);
 
 			torrent_peer_allocator_interface& get_peer_allocator() override
@@ -1051,6 +1053,8 @@ namespace aux {
 			std::unique_ptr<ip_change_notifier> m_ip_notifier;
 #if TORRENT_USE_ROUTE_SOCKET_NOTIFIER
 			std::unique_ptr<ip_change_notifier> m_route_notifier;
+			static constexpr seconds route_check_retry_interval{5};
+			time_point m_retry_route_check = max_time();
 #endif
 
 			// the addresses or device names of the interfaces we are supposed to

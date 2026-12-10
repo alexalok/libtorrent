@@ -2066,14 +2066,28 @@ retry:
 		m_route_notifier->async_wait([this](error_code const& e)
 			{ wrap(&session_impl::on_route_change, e); });
 
+		if (m_retry_route_check == max_time()) check_route_changes();
+	}
+
+	void session_impl::check_route_changes()
+	{
+		m_retry_route_check = max_time();
 		if (std::none_of(m_listen_sockets.begin(), m_listen_sockets.end()
 			, [](auto const& s) { return s->watch_routes; })) return;
 
 		error_code err;
-		auto const routes = enum_routes(m_io_context, err);
-		if (!err && std::any_of(m_listen_sockets.begin(), m_listen_sockets.end()
+		auto routes = enum_routes(m_io_context, err);
+		if (err)
+		{
+			// The notification is consumed. The table can grow between sysctl's
+			// size query and its read, without another notification to wake us.
+			m_retry_route_check = aux::time_now() + route_check_retry_interval;
+			return;
+		}
+
+		if (std::any_of(m_listen_sockets.begin(), m_listen_sockets.end()
 			, [&](auto const& s) { return s->route_classification_changed(routes); }))
-			reopen_network_sockets({});
+			reopen_listen_sockets(false, std::move(routes));
 	}
 #endif
 
@@ -2118,7 +2132,8 @@ retry:
 		}
 	}
 
-	void session_impl::reopen_listen_sockets(bool const map_ports)
+	void session_impl::reopen_listen_sockets(bool const map_ports
+		, std::optional<std::vector<ip_route>> routes)
 	{
 #ifndef TORRENT_DISABLE_LOGGING
 		session_log("reopen listen sockets");
@@ -2160,6 +2175,15 @@ retry:
 			{
 				m_cached_interfaces = ifs;
 			}
+#if TORRENT_USE_ROUTE_SOCKET_NOTIFIER
+			// A route-driven rebind needs both snapshots. Preserve existing
+			// listeners if the interface list could not be read.
+			if (routes && ec)
+			{
+				m_retry_route_check = aux::time_now() + route_check_retry_interval;
+				return;
+			}
+#endif
 		}
 
 		if (use_proxy)
@@ -2178,11 +2202,14 @@ retry:
 		}
 		else
 		{
-			auto const routes = enum_routes(m_io_context, ec);
-			if (ec && m_alerts.should_post<listen_failed_alert>())
+			if (!routes)
 			{
-				m_alerts.emplace_alert<listen_failed_alert>(""
-					, operation_t::enum_route, ec, socket_type_t::tcp);
+				routes = enum_routes(m_io_context, ec);
+				if (ec && m_alerts.should_post<listen_failed_alert>())
+				{
+					m_alerts.emplace_alert<listen_failed_alert>(""
+						, operation_t::enum_route, ec, socket_type_t::tcp);
+				}
 			}
 
 			// expand device names and populate eps
@@ -2229,9 +2256,9 @@ retry:
 			// because for IPv6 this is not following BEP 32 and BEP 45. See:
 			// https://www.bittorrent.org/beps/bep_0032.html
 			// https://www.bittorrent.org/beps/bep_0045.html
-			if (!routes.empty()) expand_unspecified_address(ifs, routes, eps);
+			if (!routes->empty()) expand_unspecified_address(ifs, *routes, eps);
 #else
-			expand_unspecified_address(ifs, routes, eps);
+			expand_unspecified_address(ifs, *routes, eps);
 #endif
 			expand_devices(ifs, eps);
 		}
@@ -3703,6 +3730,10 @@ retry:
 
 		int const tick_interval_ms = aux::numeric_cast<int>(total_milliseconds(now - m_last_second_tick));
 		m_last_second_tick = now;
+
+#if TORRENT_USE_ROUTE_SOCKET_NOTIFIER
+		if (!m_abort && now >= m_retry_route_check) check_route_changes();
+#endif
 
 		std::int32_t const stime = session_time();
 		if (stime > 65000)
@@ -7267,6 +7298,7 @@ retry:
 	void session_impl::stop_ip_notifier()
 	{
 #if TORRENT_USE_ROUTE_SOCKET_NOTIFIER
+		m_retry_route_check = max_time();
 		if (m_route_notifier)
 		{
 			m_route_notifier->cancel();
